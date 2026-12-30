@@ -588,8 +588,26 @@ export class NixieUltratemp extends NixieHeaterBase {
         catch (err) { logger.error(`Ultratemp closeAsync: ${err.message}`); return Promise.reject(err); }
     }
 }
+// Jandy 0x0C status/heat request.
+// Short form: one byte. Known to work on the JXi (see discussion #1128).
+// Full form: the four bytes an AquaLink RS sends: [mode, pool setpoint, spa setpoint, water temp], temps in F.
+//   mode: 0x00 no body on, 0x11 pool on, 0x12 spa on, 0x19 heat pool, 0x1A heat spa. Water temp 0xFF = unknown.
+export type JxiRequest = { full: boolean, heating: boolean, spa: boolean, bodyOn: boolean, poolSetpoint?: number, spaSetpoint?: number, waterTemp?: number };
+export function buildJxiPayload(req: JxiRequest): number[] {
+    if (!req.full) return [req.heating ? (req.spa ? 0xEE : 0xE9) : 0x00];
+    const toByte = (val: number, def: number) => typeof val === 'number' && isFinite(val) ? Math.min(Math.max(Math.round(val), 0), 254) : def;
+    let mode = 0x00;
+    if (req.heating) mode = req.spa ? 0x1A : 0x19;
+    else if (req.bodyOn) mode = req.spa ? 0x12 : 0x11;
+    return [mode, toByte(req.poolSetpoint, 0), toByte(req.spaSetpoint, 0), toByte(req.waterTemp, 0xFF)];
+}
 export class NixieJxiHeater extends NixieHeaterBase {
     public pollingInterval: number = 15000;
+    // Start with the short request. Until the heater has answered once, alternate with the full AquaLink RS
+    // request on each failed poll. The first form to get a reply is kept for good, so a heater that already
+    // works with the short request never sees the full one because of a later comms dropout.
+    private _useFullRequest: boolean = false;
+    private _requestConfirmed: boolean = false;
     constructor(ncp: INixieControlPanel, heater: Heater) {
         super(ncp, heater);
         this.heater = heater;
@@ -641,29 +659,46 @@ export class NixieJxiHeater extends NixieHeaterBase {
     }
     public async setStatus(sheater: HeaterState): Promise<boolean> {
         try {
-            let arg = 0x00;
-            if (this.isOn && !sheater.startupDelay && !this.closing) {
-                arg = (sheater.bodyId === 2) ? 0xEE : 0xE9;
-            }
+            let payload = this.getRequestPayload(sheater);
             let out = Outbound.create({
                 portId: this.heater.portId || 0,
                 protocol: Protocol.Jandy,
                 source: 0,
                 dest: this.heater.address,
                 action: 0x0C,
-                payload: [arg],
+                payload: payload,
                 retries: 2,
                 response: Response.create({ protocol: Protocol.Jandy, action: 0x0D }),
                 onAbort: () => { }
             });
             let success = await out.sendAsync();
+            if (!this._requestConfirmed) {
+                this._requestConfirmed = true;
+                logger.info(`JXi heater ${this.heater.name} answered the ${this._useFullRequest ? 'full AquaLink RS' : 'short'} request`);
+            }
             return success;
         } catch (err) {
             sheater.commStatus = sys.board.valueMaps.equipmentCommStatus.getValue('commerr');
             state.equipment.messages.setMessageByCode(`heater:${sheater.id}:comms`, 'error', `Communication error with ${sheater.name}`);
             logger.error(`Communication error with JXi heater: ${err.message}`);
+            if (!this._requestConfirmed) this._useFullRequest = !this._useFullRequest;
             return false;
         }
+    }
+    private getRequestPayload(sheater: HeaterState): number[] {
+        const heating = this.isOn && !sheater.startupDelay && !this.closing;
+        if (!this._useFullRequest) return buildJxiPayload({ full: false, heating: heating, spa: sheater.bodyId === 2, bodyOn: heating });
+        const units = sys.board.valueMaps.tempUnits.getName(state.temps.units);
+        const toF = (val: number) => typeof val === 'number' ? utils.convert.temperature.convertUnits(val, units, 'F') : undefined;
+        const pool = state.temps.bodies.getItemById(1);
+        const spa = state.temps.bodies.getItemById(2);
+        const isSpa = heating ? sheater.bodyId === 2 : spa.isOn === true;
+        const body = isSpa ? spa : pool;
+        return buildJxiPayload({
+            full: true, heating: heating, spa: isSpa, bodyOn: body.isOn === true,
+            poolSetpoint: toF(pool.heatSetpoint), spaSetpoint: toF(spa.heatSetpoint),
+            waterTemp: body.isOn === true ? toF(body.temp) : undefined
+        });
     }
     public async requestTemp(): Promise<void> {
         try {

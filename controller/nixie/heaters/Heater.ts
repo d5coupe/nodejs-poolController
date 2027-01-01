@@ -602,7 +602,8 @@ export function buildJxiPayload(req: JxiRequest): number[] {
     return [mode, toByte(req.poolSetpoint, 0), toByte(req.spaSetpoint, 0), toByte(req.waterTemp, 0xFF)];
 }
 export class NixieJxiHeater extends NixieHeaterBase {
-    public pollingInterval: number = 15000;
+    // The heater drops RS485 control after roughly 20s without a command, so leave room for a missed poll.
+    public pollingInterval: number = 10000;
     // Start with the short request. Until the heater has answered once, alternate with the full AquaLink RS
     // request on each failed poll. The first form to get a reply is kept for good, so a heater that already
     // works with the short request never sees the full one because of a later comms dropout.
@@ -654,7 +655,7 @@ export class NixieJxiHeater extends NixieHeaterBase {
             this.suspendPolling = false;
             if (!this.closing) this._pollTimer = setTimeout(async () => {
                 try { await self.pollEquipmentAsync() } catch (err) { }
-            }, this.pollingInterval || 15000);
+            }, this.pollingInterval || 10000);
         }
     }
     public async setStatus(sheater: HeaterState): Promise<boolean> {
